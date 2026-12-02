@@ -1,0 +1,330 @@
+diff --git a/lib/cluster/ConnectionPool.ts b/lib/cluster/ConnectionPool.ts
+index 4862fc4..9ba2f1d 100644
+--- a/lib/cluster/ConnectionPool.ts
++++ b/lib/cluster/ConnectionPool.ts
+@@ -141,8 +141,11 @@ export default class ConnectionPool extends EventEmitter {
+       this.nodes[readOnly ? "slave" : "master"][key] = redis;
+ 
+       redis.once("end", () => {
+-        if (this.nodes.all[key] && this.nodes.all[key] !== redis) {
+-          // The node was recreated (see `recreate`); leave the new one alone.
++        if (this.nodes.all[key] !== redis) {
++          // The node was already removed (see `reset`) or replaced (see
++          // `recreate`), and that removal was reported then. Its late "end"
++          // must neither remove a replacement nor drain a pool that a new
++          // connection attempt has started to refill.
+           return;
+         }
+         this.removeNode(key);
+@@ -203,17 +206,29 @@ export default class ConnectionPool extends EventEmitter {
+       }
+     });
+ 
++    const removedNodes: Array<[NodeKey, Redis]> = [];
+     Object.keys(this.nodes.all).forEach((key) => {
+       if (!newNodes[key]) {
+         debug("Disconnect %s because the node does not hold any slot", key);
+-        this.nodes.all[key].disconnect();
++        const redis = this.nodes.all[key];
+         this.removeNode(key);
++        redis.disconnect();
++        removedNodes.push([key, redis]);
+       }
+     });
+     Object.keys(newNodes).forEach((key) => {
+       const node = newNodes[key];
+       this.findOrCreate(node, node.readOnly);
+     });
++
++    // Report the removals now rather than on each node's "end", which may
++    // arrive after the cluster has already started reconnecting.
++    removedNodes.forEach(([key, redis]) => {
++      this.emit("-node", redis, key);
++    });
++    if (removedNodes.length && !Object.keys(this.nodes.all).length) {
++      this.emit("drain");
++    }
+   }
+ 
+   /**
+diff --git a/test/functional/cluster/connect.ts b/test/functional/cluster/connect.ts
+index 89b027c..291aec7 100644
+--- a/test/functional/cluster/connect.ts
++++ b/test/functional/cluster/connect.ts
+@@ -465,7 +465,12 @@ describe("cluster:connect", () => {
+ 
+   describe("multiple reconnect", () => {
+     it("should reconnect after multiple consecutive disconnect(true) are called", (done) => {
+-      new MockServer(30001);
++      const slotTable = [[0, 16383, ["127.0.0.1", 30001]]];
++      new MockServer(30001, (argv) => {
++        if (argv[0] === "cluster" && argv[1] === "SLOTS") {
++          return slotTable;
++        }
++      });
+       const cluster = new Cluster([{ host: "127.0.0.1", port: "30001" }], {
+         enableReadyCheck: false,
+       });
+diff --git a/test/functional/cluster/disconnection.ts b/test/functional/cluster/disconnection.ts
+index ed5b628..7598061 100644
+--- a/test/functional/cluster/disconnection.ts
++++ b/test/functional/cluster/disconnection.ts
+@@ -11,7 +11,12 @@ describe("disconnection", () => {
+   });
+ 
+   it("should clear all timers on disconnect", (done) => {
+-    const server = new MockServer(30000);
++    const slotTable = [[0, 16383, ["127.0.0.1", 30000]]];
++    const server = new MockServer(30000, (argv) => {
++      if (argv[0] === "cluster" && argv[1] === "SLOTS") {
++        return slotTable;
++      }
++    });
+ 
+     const setIntervalCalls = sinon.spy(global, "setInterval");
+     const clearIntervalCalls = sinon.spy(global, "clearInterval");
+diff --git a/test/functional/cluster/index.ts b/test/functional/cluster/index.ts
+index e31bdd9..b8f51af 100644
+--- a/test/functional/cluster/index.ts
++++ b/test/functional/cluster/index.ts
+@@ -370,27 +370,29 @@ describe("cluster", () => {
+       });
+       cluster.on("ready", () => {
+         expect(cluster.nodes("master")).to.have.lengthOf(2);
++        expect(cluster.nodes("all")).to.have.lengthOf(3);
+         slotTable = [
+           [0, 5460, ["127.0.0.1", 30003]],
+           [5461, 10922, ["127.0.0.1", 30002]],
+         ];
+-        cluster.refreshSlotsCache(() => {
+-          cluster.once("-node", function (removed) {
+-            expect(removed.options.port).to.eql(30001);
+-            expect(cluster.nodes("master")).to.have.lengthOf(2);
+-            expect(
+-              [
+-                cluster.nodes("master")[0].options.port,
+-                cluster.nodes("master")[1].options.port,
+-              ].sort()
+-            ).to.eql([30002, 30003]);
+-            cluster.nodes("master").forEach(function (node) {
+-              expect(node.options).to.have.property("readOnly", false);
+-            });
+-            cluster.disconnect();
+-            done();
++        // The removal is reported during the refresh, not on the node's "end"
++        cluster.once("-node", function (removed) {
++          expect(removed.options.port).to.eql(30001);
++          expect(cluster.nodes("master")).to.have.lengthOf(2);
++          expect(cluster.nodes("all")).to.have.lengthOf(2);
++          expect(
++            [
++              cluster.nodes("master")[0].options.port,
++              cluster.nodes("master")[1].options.port,
++            ].sort()
++          ).to.eql([30002, 30003]);
++          cluster.nodes("master").forEach(function (node) {
++            expect(node.options).to.have.property("readOnly", false);
+           });
++          cluster.disconnect();
++          done();
+         });
++        cluster.refreshSlotsCache();
+       });
+     });
+   });
+diff --git a/test/functional/cluster/lateNodeEnd.ts b/test/functional/cluster/lateNodeEnd.ts
+index 4d29ce7..e97a251 100644
+--- a/test/functional/cluster/lateNodeEnd.ts
++++ b/test/functional/cluster/lateNodeEnd.ts
+@@ -1,6 +1,6 @@
+ import MockServer from "../../helpers/mock_server";
+ import { expect } from "chai";
+-import { Cluster } from "../../../lib";
++import { Cluster, Redis } from "../../../lib";
+ 
+ const DISCONNECT_TIMEOUT = 200;
+ 
+@@ -63,6 +63,7 @@ describe("cluster:late node end", () => {
+ 
+     // [Setup] Configure DNS lookup
+     // The lookup made by the reconnection only resolves once the slow node has ended.
++    const createdNodes: Redis[] = [];
+     let lookups = 0;
+     let slowNodeEndedDuringLookup = false;
+     const cluster = new Cluster(
+@@ -79,13 +80,16 @@ describe("cluster:late node end", () => {
+ 
+           // Only the 2nd lookup resolves late (after the slow node has ended)
+           if (lookups === 2) {
+-            const onNodeEnd = (redis) => {
+-              if (redis.options.port !== slowPort) return;
+-              cluster.removeListener("-node", onNodeEnd);
++            // The pool reports the removal right away, so wait for the
++            // node's own "end" event instead of "-node".
++            const slowNode = createdNodes.find(
++              (redis) =>
++                redis.options.port === slowPort && redis.status !== "end"
++            );
++            slowNode.once("end", () => {
+               slowNodeEndedDuringLookup = true;
+               setImmediate(() => callback(null, "127.0.0.1"));
+-            };
+-            cluster.on("-node", onNodeEnd);
++            });
+           } else {
+             callback(null, "127.0.0.1");
+           }
+@@ -93,6 +97,8 @@ describe("cluster:late node end", () => {
+       }
+     );
+ 
++    cluster.on("+node", (redis) => createdNodes.push(redis));
++
+     // Sent during the incident: queued until the cluster is ready.
+     const pending = cluster.get("foo");
+ 
+@@ -106,4 +112,68 @@ describe("cluster:late node end", () => {
+       cluster.disconnect();
+     }
+   });
++
++  it("should reconnect after disconnect() when a removed node ends while resolving the startup nodes", async () => {
++    // [Setup] Configure Redis servers (2 mock nodes)
++    // Node 2 keeps its sockets half-open, so it only ends after disconnectTimeout
++    const redisServerHandler = (argv, c) => {
++      if (c.localPort === PORT_NODE_2) {
++        c.allowHalfOpen = true;
++      }
++      if (argv[0] === "cluster" && argv[1].toLowerCase() === "info") {
++        return "cluster_state:ok";
++      }
++      if (argv[0] === "get") {
++        return "bar";
++      }
++    };
++    new MockServer(PORT_NODE_1, redisServerHandler, slotTable);
++    new MockServer(PORT_NODE_2, redisServerHandler, slotTable);
++
++    // [Setup] Configure DNS lookup
++    // When set, the next lookup only resolves once the given promise does.
++    let delayNextLookupUntil: Promise<void> | undefined;
++    const cluster = new Cluster(
++      [
++        {
++          host: "redis.test", // Use a hostname instead of an IP to force one dnsLookup() per connect()
++          port: PORT_NODE_1,
++        },
++      ],
++      {
++        redisOptions: { disconnectTimeout: DISCONNECT_TIMEOUT },
++        dnsLookup(hostname, callback) {
++          const delay = delayNextLookupUntil ?? Promise.resolve();
++          delayNextLookupUntil = undefined;
++          delay.then(() => setImmediate(() => callback(null, "127.0.0.1")));
++        },
++      }
++    );
++
++    try {
++      await waitFor(cluster, "ready", 5 * DISCONNECT_TIMEOUT);
++      await Promise.all(cluster.nodes().map((node) => node.ping()));
++      const slowNode = cluster
++        .nodes()
++        .find((node) => node.options.port === PORT_NODE_2);
++      const slowNodeEnded = new Promise<void>((resolve) => {
++        slowNode.once("end", () => resolve());
++      });
++
++      // [Act] Reset the connection like BullMQ does: disconnect(), wait for "end", connect()
++      const ended = waitFor(cluster, "end", 5 * DISCONNECT_TIMEOUT);
++      cluster.disconnect();
++      await ended;
++      expect(slowNode.status).to.not.eql("end");
++
++      // The lookup made by connect() only resolves once the removed slow node has ended
++      delayNextLookupUntil = slowNodeEnded;
++      await cluster.connect();
++
++      expect(cluster.status).to.eql("ready");
++      expect(await cluster.get("foo")).to.eql("bar");
++    } finally {
++      cluster.disconnect();
++    }
++  });
+ });
+diff --git a/test/unit/clusters/ConnectionPool.ts b/test/unit/clusters/ConnectionPool.ts
+index 4900bb3..b52aeee 100644
+--- a/test/unit/clusters/ConnectionPool.ts
++++ b/test/unit/clusters/ConnectionPool.ts
+@@ -133,5 +133,71 @@ describe("ConnectionPool", () => {
+       pool.reset([]);
+       expect(pool.getNodes().length).to.eql(0);
+     });
++
++    it("emits -node and drain when the pool is emptied, without waiting for 'end' event", () => {
++      const pool = new ConnectionPool({});
++      const redis = pool.findOrCreate({ host: "127.0.0.1", port: 30001 });
++      sinon.stub(redis, "disconnect");
++
++      const removed = [];
++      let drains = 0;
++      pool.on("-node", (node, key) => removed.push([node, key]));
++      pool.on("drain", () => {
++        drains++;
++      });
++
++      pool.reset([]);
++
++      expect(removed).to.eql([[redis, "127.0.0.1:30001"]]);
++      expect(drains).to.eql(1);
++    });
++
++    it("does not emit drain when the pool keeps some nodes", () => {
++      const pool = new ConnectionPool({});
++      const removedRedis = pool.findOrCreate({
++        host: "127.0.0.1",
++        port: 30001,
++      });
++      pool.findOrCreate({ host: "127.0.0.1", port: 30002 });
++      sinon.stub(removedRedis, "disconnect");
++
++      const removed = [];
++      let drained = false;
++      pool.on("-node", (node, key) => removed.push([node, key]));
++      pool.on("drain", () => {
++        drained = true;
++      });
++
++      pool.reset([{ host: "127.0.0.1", port: 30002 }]);
++
++      expect(removed).to.eql([[removedRedis, "127.0.0.1:30001"]]);
++      expect(drained).to.eql(false);
++    });
++
++    it("ignores the late 'end' event of a removed node", () => {
++      const pool = new ConnectionPool({});
++      const removedRedis = pool.findOrCreate({
++        host: "127.0.0.1",
++        port: 30001,
++      });
++      sinon.stub(removedRedis, "disconnect");
++      pool.reset([]);
++
++      // A new connection attempt refills the pool before the removed node ends
++      const newRedis = pool.findOrCreate({ host: "127.0.0.1", port: 30002 });
++
++      const removed = [];
++      let drained = false;
++      pool.on("-node", (node, key) => removed.push([node, key]));
++      pool.on("drain", () => {
++        drained = true;
++      });
++
++      removedRedis.emit("end");
++
++      expect(removed).to.eql([]);
++      expect(drained).to.eql(false);
++      expect(pool.getNodes()).to.eql([newRedis]);
++    });
+   });
+ });
